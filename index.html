@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Rose point-lines</title>
+<meta name="claude:search" content="A point-cloud drawing of a red rose on a black background, with a cupped crimson bloom, a closed bud, green serrated leaves, and a thorny stem. Snow falls behind the flower, and the flower sways with the mouse. A panel on the left shows a written poem and a song player. Also called rose point art, WebGL rose, or generative flower drawing.">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;color:#e9dfe2;font-family:Georgia,"Times New Roman",serif}
+  #snow{position:fixed;top:0;left:0;width:100%;height:100%;display:block}
+  #gl{position:fixed;top:0;right:0;width:62%;height:100%;display:block}
+  .panel{position:fixed;top:0;left:0;width:38%;height:100%;box-sizing:border-box;padding:6vh 3vw;display:flex;flex-direction:column;gap:16px;overflow:auto}
+  .poem{flex:1 1 0;min-height:80px;overflow:auto;white-space:pre-line;background:rgba(0,0,0,.6);border:1px solid #3a2228;border-radius:4px;color:inherit;font-family:Chiller,"Brush Script MT",cursive;font-size:24px;line-height:1.6;padding:18px}
+  .poem .to{color:#4da3ff}
+  .player{display:flex;align-items:center;gap:12px}
+  .player button{flex:0 0 auto;width:44px;height:44px;border:none;border-radius:50%;background:#ff69b4;color:#fff;font-size:16px;cursor:pointer}
+  .player button:focus-visible{outline:2px solid #ffb6e1;outline-offset:3px}
+  .player input[type=range]{flex:1;accent-color:#ff69b4}
+  .player span{color:#ff8fc7;font-size:14px;white-space:nowrap}
+  @media (max-width:760px){
+    html,body{height:100dvh}
+    #gl{top:0;left:0;right:auto;width:100%;height:50%;height:50dvh}
+    .panel{top:50%;top:50dvh;left:0;width:100%;height:50%;height:50dvh;padding:12px 16px;gap:10px}
+    .poem{font-size:20px;line-height:1.4;padding:12px}
+    .player button{width:40px;height:40px}
+  }
+</style>
+</head>
+<body>
+<canvas id="snow"></canvas>
+<canvas id="gl" role="img" aria-label="Point-cloud drawing of a red rose"></canvas>
+<aside class="panel">
+  <div class="poem" id="poem"><!-- Write your poem here in VS Code. Visitors cannot edit it. --><div class="poem" id="poem"><!-- Write your poem here in VS Code. Visitors cannot edit it. --><span class="to">To Mitchel,</span> Here among the clouds, we are safe and sound,
+You lift me up when raindrops fall around.
+I put guitars inside my scars to let the world sing,
+Forever yours.
+May you have a happy new year you beautiful soul😘.
+Always know that my love for you will never fade.</div></div>
+  <div class="player">
+    <button id="play" type="button" aria-label="Play">▶</button>
+    <input id="seek" type="range" min="0" max="100" value="0" aria-label="Song position">
+    <span id="time">0:00 / 0:00</span>
+  </div>
+  <audio id="song" src="our-song.mp3" preload="metadata"></audio>
+</aside>
+<script>
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: true });
+if (!gl) {
+  document.body.innerHTML = '<p style="color:#ccc;font-family:sans-serif;padding:24px">This drawing needs WebGL, which this browser does not support.</p>';
+  throw new Error('WebGL unavailable');
+}
+
+const TAU = Math.PI * 2;
+
+// ---------- random and maths helpers ----------
+let rs = 90210;
+function rand() { rs = (Math.imul(rs, 1664525) + 1013904223) >>> 0; return rs / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+
+const LIGHT = norm([-0.4, 0.5, 0.8]);
+const C = {
+  deep: [0.28, 0.01, 0.05], crimson: [0.70, 0.04, 0.15], rose: [0.92, 0.2, 0.32],
+  sepal: [0.28, 0.44, 0.14], stem: [0.2, 0.38, 0.14], thorn: [0.34, 0.22, 0.12],
+  leafD: [0.08, 0.24, 0.07], leafL: [0.36, 0.56, 0.2],
+  hairBase: [1, 0.82, 0.86], hairTip: [1, 0.96, 0.97],
+};
+
+const PTS = [], HAIR = [];
+function put(arr, p, c, v, s, tip) {
+  arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], s, tip);
+}
+
+// Local frame at origin o: x and z are directions. pt() maps local to world, dir() only rotates.
+function basis(o, x, z) {
+  const Z = norm(z), d = dot(x, Z);
+  const X = norm([x[0] - Z[0] * d, x[1] - Z[1] * d, x[2] - Z[2] * d]);
+  const Y = cross(Z, X);
+  const dir = p => [0, 1, 2].map(i => X[i] * p[0] + Y[i] * p[1] + Z[i] * p[2]);
+  return { pt: p => dir(p).map((v, i) => o[i] + v), dir };
+}
+
+// Surface normal from finite differences
+function surfN(f, u, v) {
+  const e = 0.004, P = f(u, v);
+  return norm(cross(sub(f(u + e, v), P), sub(f(u, v + e), P)));
+}
+
+function bez(a, c, b, t) {
+  const m = 1 - t;
+  return [0, 1, 2].map(i => m * m * a[i] + 2 * m * t * c[i] + t * t * b[i]);
+}
+
+// ---------- rose petal ----------
+// u runs from base (0) to tip (1), v runs across the width (-1 to 1)
+function petalPos(p, u, v) {
+  const cs = Math.cos(p.th), sn = Math.sin(p.th), cp = Math.cos(p.ph), sp = Math.sin(p.ph);
+  const er = [cs, sn, 0], et = [-sn, cs, 0], ez = [0, 0, 1];
+  const out = [cp * cs, cp * sn, -sp];
+  const wv = p.W * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.7)), 0.8);
+  const cup = p.cup * v * v
+    + p.ruf * Math.sin(u * p.rf + p.rph + v * 1.3) * v * v * smooth(0.2, 0.7, u);
+  return [0, 1, 2].map(i =>
+    p.r0 * er[i] + p.h0 * ez[i]
+    + p.L * u * (sp * er[i] + cp * ez[i])
+    + p.L * p.flare * u * u * er[i]
+    - p.L * p.curl * u * u * ez[i]
+    + et[i] * wv * v
+    + out[i] * wv * cup);
+}
+
+function petalN(p, u, v) {
+  const n = surfN((a, b) => petalPos(p, a, b), u, v);
+  const o = [Math.cos(p.ph) * Math.cos(p.th), Math.cos(p.ph) * Math.sin(p.th), -Math.sin(p.ph)];
+  return dot(n, o) < 0 ? n.map(x => -x) : n;
+}
+
+function addPetal(fr, p, count, hairs, bud) {
+  for (let i = 0; i < count; i++) {
+    const u = Math.pow(rand(), 0.8), v = rnd(-1, 1), av = Math.abs(v);
+    const nw = fr.dir(petalN(p, u, v));
+    let c = mix3(C.deep, C.crimson, smooth(0.05, 0.5, u));
+    c = mix3(c, C.rose, 0.5 * smooth(0.55, 1, u) + 0.35 * smooth(0.6, 1, av));
+    c = c.map(x => x * (0.82 + 0.18 * Math.sin(v * 20 + u * 6 + p.rph)) * p.tone);
+    if (bud) c = mix3(c, C.sepal, 0.6 * (1 - smooth(0.05, 0.4, u)));
+    const sh = (0.3 + 0.85 * Math.abs(dot(nw, LIGHT))) * (0.6 + 0.4 * smooth(0, 0.3, u)) * rnd(0.9, 1.1);
+    put(PTS, fr.pt(petalPos(p, u, v)), c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+  }
+  // Hairlike strokes that lift off the petal edges
+  for (let i = 0; i < hairs; i++) {
+    const u = 0.3 + 0.7 * rand(), v = rand() < 0.5 ? -1 : 1;
+    const n = petalN(p, u, v);
+    const d = norm([n[0] + rnd(-0.5, 0.5), n[1] + rnd(-0.5, 0.5), n[2] + rnd(-0.5, 0.5) - 0.3]);
+    const len = p.L * rnd(0.05, 0.13), V = fr.dir(d).map(x => x * len), s = rand();
+    const P = fr.pt(petalPos(p, u, v));
+    put(HAIR, P, C.hairBase, V, s, 0);
+    put(HAIR, P, C.hairTip, V, s, 1);
+  }
+}
+
+function addRose(center, axis, S, bud) {
+  const fr = basis(center, [1, 0, 0], axis);
+  const N = bud ? 9 : 26, spin = rnd(0, TAU);
+  for (let i = 0; i < N; i++) {
+    const k = Math.pow(i / N, 0.8);            // 0 = outermost petal, 1 = innermost
+    const L = S * lerp(bud ? 0.55 : 0.8, bud ? 0.4 : 0.5, k) * rnd(0.92, 1.06);
+    const p = {
+      th: spin + i * 2.39996 + rnd(-0.1, 0.1), // golden-angle spiral
+      ph: lerp(bud ? 0.7 : 1.3, bud ? 0.1 : 0.3, k) + rnd(-0.05, 0.05),
+      r0: S * lerp(bud ? 0.16 : 0.5, bud ? 0.03 : 0.1, k),
+      h0: S * lerp(-0.05, 0.25, k),
+      L, W: L * lerp(0.42, 0.36, k),
+      flare: lerp(0.15, 0.03, k), curl: lerp(0.14, -0.02, k),
+      cup: lerp(0.5, 0.7, k), ruf: rnd(0.02, 0.05), rf: rnd(12, 18), rph: rnd(0, TAU),
+      tone: lerp(1.05, 0.8, k) * rnd(0.92, 1.08),
+    };
+    addPetal(fr, p, Math.round((bud ? 500 : 1900) * (1 - 0.35 * k)),
+      bud ? 30 : Math.round(150 * (1 - 0.4 * k)), bud);
+  }
+  // Tight core so the centre never shows a gap
+  for (let i = 0; i < (bud ? 300 : 2000); i++) {
+    const s = rand(), r = S * 0.2 * Math.sqrt(rand()) * (1 - s), th = rand() * TAU;
+    put(PTS, fr.pt([r * Math.cos(th), r * Math.sin(th), S * (0.2 + 0.4 * s)]),
+      mix3(C.deep, C.crimson, rand() * 0.6), [0, 0, 0], rand(), 0);
+  }
+}
+
+// ---------- stems, thorns, leaves ----------
+function addStem(a, c, b, rad, count) {
+  for (let i = 0; i < count; i++) {
+    const t = rand(), th = rand() * TAU, q = bez(a, c, b, t);
+    const n = [Math.cos(th), 0, Math.sin(th)];
+    const sh = (0.3 + 0.7 * Math.max(0, dot(n, LIGHT))) * rnd(0.8, 1.15);
+    put(PTS, [q[0] + n[0] * rad, q[1], q[2] + n[2] * rad], C.stem.map(x => x * sh), [0, 0, 0], rand(), 0);
+  }
+}
+
+function addThorns(a, c, b, count) {
+  for (let i = 0; i < count; i++) {
+    const q = bez(a, c, b, rnd(0.15, 0.9)), side = rand() < 0.5 ? -1 : 1;
+    const V = norm([side * 0.8, 0.3, 0.2]).map(x => x * 0.07), s = rand();
+    const P = [q[0] + side * 0.03, q[1], q[2]];
+    put(HAIR, P, C.thorn, V, s, 0);
+    put(HAIR, P, C.thorn, V, s, 1);
+  }
+}
+
+function addLeaf(o, x, z, L, Wd, count) {
+  const fr = basis(o, x, z);
+  // Serrated, folded leaflet: u runs along the length, v across the width
+  const f = (u, v) => {
+    const w = Wd * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.7)), 0.7) * (0.88 + 0.12 * Math.abs(Math.sin(u * 30)));
+    return [u * L, v * w, 0.1 * L * Math.abs(v) + 0.12 * L * u * u];
+  };
+  for (let i = 0; i < count; i++) {
+    const u = Math.pow(rand(), 0.9), v = rnd(-1, 1), av = Math.abs(v);
+    const nw = fr.dir(surfN(f, u, v));
+    let c = mix3(C.leafD, C.leafL, clamp(0.15 + 0.4 * u + 0.12 * Math.sin(av * 14)));
+    if (av < 0.05) c = mix3(c, C.leafL, 0.7); // midrib
+    const sh = (0.35 + 0.8 * Math.abs(dot(nw, LIGHT))) * rnd(0.85, 1.1);
+    put(PTS, fr.pt(f(u, v)), c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+  }
+}
+
+// ---------- scene ----------
+function buildScene() {
+  // Main bloom and its stem, which curves down off the bottom edge
+  const bloomC = [0, 0.2, 0], bloomAx = norm([0.2, -0.22, 1]);
+  const A = bloomC.map((v, i) => v - bloomAx[i] * 0.2);
+  const ctrl = [-0.3, -0.9, -0.6], B = [0.2, -2.1, -0.6];
+  addStem(A, ctrl, B, 0.035, 5200);
+  addThorns(A, ctrl, B, 22);
+  addRose(bloomC, bloomAx, 1.0, false);
+  addLeaf(bez(A, ctrl, B, 0.6), [0.85, -0.45, 0.1], [0.25, 0.3, 0.92], 0.85, 0.3, 4200);
+  addLeaf(bez(A, ctrl, B, 0.8), [-0.85, -0.55, 0.05], [-0.2, 0.2, 0.95], 0.8, 0.28, 4000);
+
+  // Closed bud on a side branch
+  const budC = [-0.95, 0.95, -0.35], budAx = norm([-0.35, 0.75, 0.55]);
+  const budBase = budC.map((v, i) => v - budAx[i] * 0.2);
+  const bc = [-0.7, 0.5, -0.6];
+  addStem(budBase, bc, A, 0.02, 1500);
+  addLeaf(bez(budBase, bc, A, 0.5), [-1, 0.1, 0], [0, 0.3, 1], 0.45, 0.16, 1800);
+  addRose(budC, budAx, 0.7, true);
+}
+buildScene();
+
+// ---------- GPU setup ----------
+const VS = `
+attribute vec3 aPos, aCol, aVec; attribute vec2 aSF;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair;
+varying vec4 vC;
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  vec3 p = aPos;
+  p += 0.04 * flow(p, uT);
+  p += 0.01 * flow(p*3.7 + 4.0, uT*1.9);
+  vec3 hv = aVec * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+  p += tip * hv;
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, q.y*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_PointSize = uPs * 6.0 / w;
+  vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip));
+}`;
+const FS = `precision mediump float; varying vec4 vC; void main(){ gl_FragColor = vC; }`;
+
+function shader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const loc = {};
+for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {};
+for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair']) U[n] = gl.getUniformLocation(prog, n);
+
+function buf(arr) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+  return { b, n: arr.length / 11 };
+}
+const BUF = { pts: buf(PTS), hair: buf(HAIR) };
+
+function bind(o) {
+  const S = 44;
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b);
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF); gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, S, 36);
+}
+
+// ---------- snowfall (2D canvas behind the rose) ----------
+const snowCv = document.getElementById('snow');
+const sctx = snowCv.getContext('2d');
+let flakes = [];
+
+function newFlake(anywhere) {
+  return {
+    x0: Math.random() * innerWidth,
+    y: anywhere ? Math.random() * innerHeight : -10,
+    r: 0.6 + Math.random() * 2.2,     // size
+    vy: 18 + Math.random() * 40,      // fall speed
+    amp: 6 + Math.random() * 18,      // side-to-side drift
+    sp: 0.4 + Math.random() * 0.8,    // drift speed
+    ph: Math.random() * TAU,
+    a: 0.35 + Math.random() * 0.6     // opacity
+  };
+}
+
+function sizeSnow() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  snowCv.width = Math.round(innerWidth * dpr);
+  snowCv.height = Math.round(innerHeight * dpr);
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const n = Math.min(260, Math.round(innerWidth * innerHeight / 7000));
+  flakes = Array.from({ length: n }, () => newFlake(true));
+}
+
+function drawSnow(dt) {
+  const h = innerHeight;
+  sctx.clearRect(0, 0, innerWidth, h);
+  sctx.fillStyle = '#fff';
+  for (let i = 0; i < flakes.length; i++) {
+    const f = flakes[i];
+    f.y += f.vy * dt;
+    if (f.y > h + 6) { flakes[i] = newFlake(false); continue; }
+    sctx.globalAlpha = f.a;
+    sctx.beginPath();
+    sctx.arc(f.x0 + Math.sin(t * f.sp + f.ph) * f.amp, f.y, f.r, 0, TAU);
+    sctx.fill();
+  }
+  sctx.globalAlpha = 1;
+}
+
+// ---------- interaction and loop ----------
+let W = innerWidth, H = innerHeight;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = cv.getBoundingClientRect();
+  W = r.width; H = r.height;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  gl.viewport(0, 0, cv.width, cv.height);
+  sizeSnow();
+}
+addEventListener('resize', resize);
+resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => {
+  mouse.tx = e.clientX / innerWidth * 2 - 1;
+  mouse.ty = e.clientY / innerHeight * 2 - 1;
+});
+
+let paused = false, t = 0, last = performance.now();
+addEventListener('keydown', e => {
+  if (e.key === ' ' && !/TEXTAREA|INPUT|BUTTON|AUDIO/.test(e.target.tagName)) { paused = !paused; e.preventDefault(); }
+});
+
+// ---------- song player ----------
+const song = document.getElementById('song');
+const playBtn = document.getElementById('play');
+const seek = document.getElementById('seek');
+const timeEl = document.getElementById('time');
+const fmt = s => { s = Math.floor(s || 0); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+
+playBtn.addEventListener('click', () => { if (song.paused) song.play(); else song.pause(); });
+song.addEventListener('play', () => { playBtn.textContent = '❚❚'; playBtn.setAttribute('aria-label', 'Pause'); });
+song.addEventListener('pause', () => { playBtn.textContent = '▶'; playBtn.setAttribute('aria-label', 'Play'); });
+song.addEventListener('timeupdate', () => {
+  if (song.duration) seek.value = song.currentTime / song.duration * 100;
+  timeEl.textContent = fmt(song.currentTime) + ' / ' + fmt(song.duration);
+});
+seek.addEventListener('input', () => {
+  if (song.duration) song.currentTime = seek.value / 100 * song.duration;
+});
+
+function tick(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!paused) t += dt;
+  mouse.x += (mouse.tx - mouse.x) * 0.05;
+  mouse.y += (mouse.ty - mouse.y) * 0.05;
+
+  const ay = Math.sin(t * 0.23) * 0.08 + mouse.x * 0.28;
+  const ax = Math.sin(t * 0.17 + 1) * 0.04 + mouse.y * 0.16;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t);
+  gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, 3.0 * Math.min(1, asp * 1.3));
+  gl.uniform1f(U.uPs, Math.max(1.5, cv.height / 800 * 2.4));
+  gl.uniform1f(U.uHair, 1 + 0.4 * Math.sin(t * 0.55));
+
+  // Solid points first
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1);
+  gl.uniform1f(U.uBias, 0);
+  bind(BUF.pts);
+  gl.drawArrays(gl.POINTS, 0, BUF.pts.n);
+
+  // Translucent hairlike strokes on top
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 0.7);
+  gl.uniform1f(U.uBias, 0.004);
+  bind(BUF.hair);
+  gl.drawArrays(gl.LINES, 0, BUF.hair.n);
+
+  drawSnow(paused ? 0 : dt);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
